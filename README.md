@@ -52,6 +52,28 @@ Before running the tool for the first time, configure your iOS device:
    - After restarting, unlock your device and tap **Turn On** on the popup, then enter your passcode.
 4. **Connect to Wi-Fi**:
    - Ensure both your computer and your iOS device are connected to the same local Wi-Fi network.
+5. **Get Device IP Address (Optional for direct IP connection)**:
+   - On your iOS device, open **Settings > Wi-Fi**.
+   - Tap the blue info icon (**ⓘ**) next to the connected network.
+   - Note down the **IP Address** (e.g., `192.168.1.15`).
+
+---
+
+## Automatic Wi-Fi Caching & Wireless Sync
+
+iOS Capture features an **ADB-style caching and wireless transition workflow**. You only need to plug in your device via USB once to pair and cache its Wi-Fi IP address, and subsequent runs will automatically connect wirelessly over your local network:
+
+1. **First-Time Setup (USB Caching)**:
+   - Make sure your host computer and iOS device are connected to the same Wi-Fi network.
+   - Plug in your iOS device via USB, unlock it, and accept the **"Trust This Computer"** prompt.
+   - Run the script (e.g., `start_capture.bat`).
+   - The script will automatically connect over USB, resolve the device's local Wi-Fi IP address (via mDNS and Bonjour), save it to `.ip_cache.json` in the root folder, and transition the active session wirelessly. Once you see the message `[Discovery] Successfully connected wirelessly! You can unplug the USB cable now.`, you can safely disconnect the USB cable and continue syncing wirelessly.
+2. **Subsequent Runs (Wireless Caching Fallback)**:
+   - Simply run the script *without* the USB cable connected.
+   - The script automatically checks `.ip_cache.json` for a cached IP address, attempts to establish a wireless connection to it, and starts live syncing.
+3. **Automatic Re-Discovery**:
+   - If your device's IP address changes (e.g., due to DHCP renewal or moving to a different subnet) and the wireless connection to the cached IP fails, the script will notify you and ask if you want to attempt auto-discovery over USB.
+   - Simply plug the device back in via USB to automatically update the cache and reconnect.
 
 ---
 
@@ -87,6 +109,7 @@ You can run the module directly from your virtual environment with specific comm
 | Flag | Type | Description |
 | :--- | :--- | :--- |
 | `--udid <UDID>` / `--serial <SERIAL>` | String | Target a specific connected iOS device by its Unique Device Identifier (UDID) or serial number. Skips auto-discovery. |
+| `--ip <IP>` | String | Connect directly to the iOS device via its local IP address (Wi-Fi) bypassing usbmuxd discovery. |
 | `--poll-interval <SEC>` | Integer | Set how frequently (in seconds) the script checks for new files. Default: `3` seconds. |
 | `--delete-on-device` | Flag | Deletes source images/videos from the device after successfully pulling them to save phone storage. |
 | `--output-dir <PATH>` | String | Save pulled files to a local computer folder. If omitted, files are saved in a timestamped folder nested under `captures/` (e.g. `captures/capture_YYYYMMDD_HHMMSS/`). |
@@ -95,6 +118,7 @@ You can run the module directly from your virtual environment with specific comm
 | `--type <TYPE>` | Choice | Restrict capture to specific media types. Options: `all` (default), `image`, `video`. |
 | `--dry-run` | Flag | Run in simulation mode: prints what would be pulled or deleted but makes no changes to the device or local filesystem. |
 | `--quiet` | Flag | Run in quiet mode: silences periodic polling status and heartbeat logs, printing only transfer operations and errors. |
+| `--clear-cache` | Flag | Delete the cached device IP address(es) from `.ip_cache.json` and exit. Useful when your device has a new IP or you want to force a fresh USB discovery on the next run. |
 
 ---
 
@@ -161,3 +185,14 @@ When using iOS Capture, keep the following security considerations in mind:
 - **Connection drops or is unstable over Wi-Fi**:
   - Keep the phone close to your Wi-Fi router.
   - Some corporate Wi-Fi networks block device-to-device communication (AP Isolation). If this is the case, consider hosting a mobile hotspot from your computer or phone and connecting both devices to it.
+  - **Using direct IP connection**: If Bonjour/usbmuxd fails to discover your device over Wi-Fi, try connecting directly to its IP address:
+    ```bash
+    start_capture.bat --ip 192.168.1.15
+    ```
+    Ensure the device has been paired via USB to this machine at least once beforehand.
+- **Device IP changed / stale cache**:
+  - If the tool tries to connect to an old cached IP (e.g., after a DHCP renewal or network change), clear the cache and let it re-discover over USB:
+    ```bash
+    start_capture.bat --clear-cache
+    ```
+    Then plug in the device via USB and run again to rebuild the cache with the new IP.
