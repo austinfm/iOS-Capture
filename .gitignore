@@ -6,6 +6,7 @@ __pycache__/
 # Local device cache
 .device_ip
 .device_udid
+.ip_cache.json
 
 # Virtual Environment
 .venv/

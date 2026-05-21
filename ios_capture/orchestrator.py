@@ -7,11 +7,17 @@ import subprocess
 import posixpath
 import json
 import socket
+import concurrent.futures
 from datetime import datetime
 
 # pymobiledevice3 imports
 from pymobiledevice3.usbmux import list_devices
 from pymobiledevice3.lockdown import create_using_tcp, create_using_usbmux, get_mobdev2_lockdowns
+try:
+    from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+    _IOS17_WIRELESS = True
+except ImportError:
+    _IOS17_WIRELESS = False
 from pymobiledevice3.services.afc import AfcService
 from pymobiledevice3.exceptions import (
     ConnectionFailedToUsbmuxdError,
@@ -40,10 +46,14 @@ CACHE_FILE = ".ip_cache.json"
 
 
 async def safe_get_value(lockdown, key: str) -> str:
-    """Helper to call get_value and handle both synchronous and asynchronous results."""
+    """Helper to call get_value and handle both synchronous and asynchronous results.
+    Always returns a plain str; returns '' if the value is missing or not a string.
+    """
     val = lockdown.get_value(key=key)
     if asyncio.iscoroutine(val) or hasattr(val, "__await__"):
-        return await val
+        val = await val
+    if not isinstance(val, str):
+        return ""
     return val
 
 
@@ -117,6 +127,126 @@ async def discover_device_ip(target_udid: str, timeout: float = 5.0) -> str | No
     except Exception as e:
         print(f"[Discovery] Bonjour scan failed: {e}")
     return None
+
+
+
+def _search_arp_table(mac_normalized: str) -> str | None:
+    """Searches the local ARP table for an IP matching the given normalized (no-colon) MAC."""
+    try:
+        result = subprocess.run(["arp", "-a"], capture_output=True, text=True, timeout=5)
+        for line in result.stdout.splitlines():
+            # Windows: "  192.168.1.15          aa-bb-cc-dd-ee-ff     dynamic"
+            # macOS:   "? (192.168.1.15) at aa:bb:cc:dd:ee:ff on en0"
+            # Linux:   "192.168.1.15 ether aa:bb:cc:dd:ee:ff  C  eth0"
+            line_mac = line.lower().replace("-", "").replace(":", "").replace(" ", "")
+            if mac_normalized in line_mac:
+                parts = line.split()
+                for part in parts:
+                    candidate = part.strip("()")
+                    try:
+                        socket.inet_aton(candidate)
+                        if not candidate.startswith("127.") and not candidate.startswith("169.254."):
+                            return candidate
+                    except socket.error:
+                        pass
+    except Exception:
+        pass
+    return None
+
+
+async def _populate_arp_cache() -> None:
+    """Probes all IPs on the local /24 subnet via TCP SYN to populate the OS ARP table.
+    Even rejected connections (RST) cause the kernel to record the ARP entry for the host.
+    Port 62078 is the iOS lockdownd port — the iPhone always responds.
+    """
+    try:
+        # Determine local non-loopback IPv4 address
+        local_ip = None
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if not addr.startswith("127.") and not addr.startswith("169.254."):
+                local_ip = addr
+                break
+        if not local_ip:
+            local_ip = socket.gethostbyname(socket.gethostname())
+        parts = local_ip.split(".")
+        if len(parts) != 4:
+            return
+        subnet_prefix = f"{parts[0]}.{parts[1]}.{parts[2]}"
+        print(f"[Discovery] Probing {subnet_prefix}.1-254 to populate ARP cache (a few seconds)...")
+
+        def probe(ip: str) -> None:
+            """Attempt a TCP connection to iOS lockdownd to populate the ARP table for this IP.
+            Port 62078 is iOS lockdownd — the iPhone always responds (accept or RST).
+            Even a RST causes the OS kernel to record the MAC/IP pair in the ARP table.
+            """
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.3)
+                    s.connect((ip, 62078))
+            except OSError:
+                pass
+
+        loop = asyncio.get_event_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as executor:
+            tasks = [
+                loop.run_in_executor(executor, probe, f"{subnet_prefix}.{i}")
+                for i in range(1, 255)
+            ]
+            await asyncio.gather(*tasks, return_exceptions=True)
+        # Brief pause for OS to process ARP responses
+        await asyncio.sleep(0.4)
+    except Exception as e:
+        print(f"[Discovery] Subnet probe failed: {e}")
+
+
+async def discover_ip_via_arp(lockdown) -> str | None:
+    """Gets the device's Wi-Fi IP by matching its WiFi MAC address in the local ARP table.
+    Uses a two-pass approach:
+      1. Check the current ARP table directly (instant).
+      2. If not found, probe the local /24 subnet to populate ARP, then check again.
+    Works on all platforms without requiring Bonjour/mDNS.
+    """
+    try:
+        wifi_mac = await safe_get_value(lockdown, "WiFiAddress")
+        if not wifi_mac or ":" not in wifi_mac:
+            # Not a valid MAC address
+            return None
+        print(f"[Discovery] Looking up device Wi-Fi MAC {wifi_mac} in ARP table...")
+        mac_normalized = wifi_mac.lower().replace(":", "")
+
+        # Pass 1: fast ARP table check
+        ip = _search_arp_table(mac_normalized)
+        if ip:
+            print(f"[Discovery] ARP match found: {wifi_mac} -> {ip}")
+            return ip
+
+        # Pass 2: subnet probe to populate ARP cache, then re-check
+        print(f"[Discovery] {wifi_mac} not in ARP cache. Running subnet probe...")
+        await _populate_arp_cache()
+        ip = _search_arp_table(mac_normalized)
+        if ip:
+            print(f"[Discovery] ARP match found after subnet scan: {wifi_mac} -> {ip}")
+            return ip
+
+        # If still not found, the network almost certainly has AP/client isolation
+        print(f"\n[Discovery] Device MAC {wifi_mac} not found after subnet probe.")
+        print("[Discovery] Your Wi-Fi network likely has AP isolation (client isolation) enabled.")
+        print("[Discovery] This is common on university and enterprise Wi-Fi networks and")
+        print("[Discovery] blocks direct device-to-device communication over Wi-Fi.\n")
+        print("[Discovery] Options to enable wireless capture:")
+        print("  Option A - iPhone Personal Hotspot (recommended):")
+        print("    1. On your iPhone go to Settings > Personal Hotspot and enable it.")
+        print("    2. Connect your PC to the iPhone's hotspot Wi-Fi network.")
+        print("    3. Plug the USB cable in once - the script will discover and cache the IP.")
+        print("    4. On future runs the USB cable is not needed.")
+        print("  Option B - USB only (always works on any network):")
+        print("    Keep the USB cable plugged in. Capture runs fully over USB.\n")
+
+    except Exception as e:
+        print(f"[Discovery] ARP lookup failed: {e}")
+    return None
+
 
 
 def check_windows_service() -> str:
@@ -272,8 +402,47 @@ async def scan_device_directory(afc: AfcService, device_dir: str) -> dict[str, d
     return found_files
 
 
-async def silent_reconnect(udid: str | None, ip_address: str | None = None, max_retries: int = 15, delay: int = 2) -> tuple[bool, str | None, any]:
-    """Attempts to reconnect to the iOS device silently for 30 seconds."""
+async def connect_wireless(ip: str) -> tuple:
+    """Attempts wireless connection using legacy TCP (iOS 16-) then RemoteXPC (iOS 17+).
+    Returns (lockdown, rsd) where rsd must stay alive for the session on iOS 17+.
+    Returns (None, None) on failure.
+    """
+    try:
+        lk = await create_using_tcp(hostname=ip)
+        return lk, None
+    except ConnectionTerminatedError:
+        pass  # iOS 17+ drops legacy TCP wireless; try RemoteXPC
+    except Exception as e:
+        if is_security_exception(e):
+            raise
+        print(f"[Discovery] TCP wireless (port 62078) failed: {type(e).__name__}: {e!r}")
+        return None, None
+
+    if not _IOS17_WIRELESS:
+        print("[Discovery] pymobiledevice3 build does not include iOS 17+ wireless support.")
+        return None, None
+
+    rsd = RemoteServiceDiscoveryService((ip, 58783))
+    try:
+        print(f"[Discovery] Trying iOS 17+ RemoteXPC protocol (port 58783)...")
+        await rsd.connect()
+        # rsd IS a LockdownServiceProvider — use it directly as the lockdown
+        return rsd, rsd
+    except Exception as e:
+        if is_security_exception(e):
+            raise
+        print(f"[Discovery] iOS 17+ RemoteXPC failed: {type(e).__name__}: {e!r}")
+        try:
+            await rsd.close()
+        except Exception:
+            pass
+        return None, None
+
+
+async def silent_reconnect(udid: str | None, ip_address: str | None = None, max_retries: int = 15, delay: int = 2) -> tuple[bool, str | None, any, any]:
+    """Attempts to reconnect to the iOS device silently for 30 seconds.
+    Returns (success, device_name, lockdown, rsd) where rsd is non-None for iOS 17+ wireless.
+    """
     if ip_address:
         print(f"[Fail-safe] Connection lost. Attempting silent reconnection to IP {ip_address} for 30 seconds...")
     else:
@@ -281,16 +450,19 @@ async def silent_reconnect(udid: str | None, ip_address: str | None = None, max_
     for attempt in range(max_retries):
         try:
             if ip_address:
-                lockdown = await create_using_tcp(hostname=ip_address)
+                lockdown, rsd = await connect_wireless(ip_address)
+                if lockdown is None:
+                    raise ConnectionError("wireless connect returned None")
             else:
                 lockdown = await create_using_usbmux(serial=udid)
+                rsd = None
             device_name = await safe_get_value(lockdown, "DeviceName")
             print(f"[Fail-safe] Reconnected successfully to device: {device_name}")
-            return True, device_name, lockdown
+            return True, device_name, lockdown, rsd
         except Exception:
             pass
         await asyncio.sleep(delay)
-    return False, None, None
+    return False, None, None, None
 
 
 def show_onboarding_guide():
@@ -396,6 +568,7 @@ async def async_main():
     parser.add_argument("--dry-run", action="store_true", help="Preview the sync process without modifying the device or pulling files")
     parser.add_argument("--quiet", action="store_true", help="Silence polling, heartbeat, and stability logs")
     parser.add_argument("--clear-cache", action="store_true", help="Clear the cached device IP address(es) and exit")
+    parser.add_argument("--rsd", nargs=2, metavar=("ADDRESS", "PORT"), help="Connect via an existing tunnel RSD endpoint (iOS 17+). Run 'python -m pymobiledevice3 lockdown start-tunnel' in an admin shell to get these values.")
     args = parser.parse_args()
 
     if args.clear_cache:
@@ -410,12 +583,32 @@ async def async_main():
     udid = args.udid
     target_ip = args.ip
     lockdown = None
+    _wireless_rsd = None  # Keeps iOS 17+ RemoteXPC connection alive for the session
 
-    if target_ip:
+    if args.rsd:
+        # User provided RSD endpoint from a running tunnel (iOS 17+)
+        rsd_address, rsd_port_str = args.rsd
+        rsd_port = int(rsd_port_str)
+        print(f"[Orchestrator] Connecting to RSD tunnel endpoint [{rsd_address}]:{rsd_port}...")
+        try:
+            rsd = RemoteServiceDiscoveryService((rsd_address, rsd_port))
+            await rsd.connect()
+            lockdown = rsd
+            _wireless_rsd = rsd
+            try:
+                udid = rsd.udid
+            except AttributeError:
+                udid = args.udid or "unknown"
+        except Exception as e:
+            handle_connection_exception(e)
+    elif target_ip:
         # User specified IP explicitly
         print(f"[Orchestrator] Connecting directly to device over Wi-Fi at IP {target_ip}...")
         try:
-            lockdown = await create_using_tcp(hostname=target_ip)
+            lockdown, _wireless_rsd = await connect_wireless(target_ip)
+            if lockdown is None:
+                print(f"[Error] Could not connect to {target_ip} via any wireless protocol.")
+                sys.exit(1)
             try:
                 udid = lockdown.udid
             except AttributeError:
@@ -451,7 +644,11 @@ async def async_main():
         if cached_ip:
             print(f"[Orchestrator] Found cached IP {cached_ip} for device {cached_udid}. Attempting wireless connection...")
             try:
-                lockdown = await create_using_tcp(hostname=cached_ip)
+                wireless_lockdown, wireless_rsd = await connect_wireless(cached_ip)
+                if wireless_lockdown is None:
+                    raise ConnectionError("wireless connect returned None")
+                lockdown = wireless_lockdown
+                _wireless_rsd = wireless_rsd
                 udid = cached_udid
                 target_ip = cached_ip
                 connected = True
@@ -504,28 +701,45 @@ async def async_main():
             except Exception:
                 pass
 
-            # Discover IP address over USB
-            print(f"[Discovery] Resolving Wi-Fi IP for device '{device_name}' ({udid})...")
-            resolved_ip = resolve_device_name_ip(device_name)
-            if not resolved_ip:
-                resolved_ip = await discover_device_ip(udid, timeout=4.0)
+            # Ask for Wi-Fi IP directly
+            print(f"\n[Discovery] Connected to '{device_name}' over USB.")
+            print("[Discovery] On iPhone: Settings > Wi-Fi > tap your network > IP Address")
+            resolved_ip = None
+            try:
+                if sys.stdin.isatty():
+                    manual_ip = input("[Discovery] Enter device IP for wireless (or press Enter to use USB only): ").strip()
+                else:
+                    manual_ip = ""
+            except (KeyboardInterrupt, EOFError):
+                manual_ip = ""
+            if manual_ip:
+                resolved_ip = manual_ip
+                print(f"[Discovery] Using IP: {resolved_ip}")
 
             if resolved_ip:
-                save_ip_cache(udid, resolved_ip, device_name)
-                print(f"[Discovery] Transitioning to wireless connection at {resolved_ip}...")
+                print(f"[Discovery] Verifying wireless connection at {resolved_ip}...")
                 try:
-                    wireless_lockdown = await create_using_tcp(hostname=resolved_ip)
-                    # Successful wireless connection! Close the USB connection and use wireless
+                    wireless_lockdown, wireless_rsd = await connect_wireless(resolved_ip)
+                    if wireless_lockdown is None:
+                        raise ConnectionError("wireless connect returned None")
+                    save_ip_cache(udid, resolved_ip, device_name)
                     lockdown = wireless_lockdown
+                    _wireless_rsd = wireless_rsd
                     target_ip = resolved_ip
-                    print(f"[Discovery] Successfully connected wirelessly! You can unplug the USB cable now.")
+                    print(f"[Discovery] Wireless connection successful. You can unplug the USB cable.")
                 except Exception as wireless_err:
                     if is_security_exception(wireless_err):
                         handle_connection_exception(wireless_err)
-                    print(f"[Discovery] Wireless connection failed: {wireless_err}")
-                    print(f"[Discovery] Falling back to USB connection for this session.")
+                    print(f"[Discovery] Wireless connection failed: {type(wireless_err).__name__}: {wireless_err!r}")
+                    print(f"[Discovery] iOS 17+ requires a tunnel for wireless. To connect wirelessly:")
+                    print(f"[Discovery]   1. Open an Administrator terminal")
+                    print(f"[Discovery]   2. Run: python -m pymobiledevice3 lockdown start-tunnel")
+                    print(f"[Discovery]   3. Note the RSD address and port from the output")
+                    print(f"[Discovery]   4. Restart with: --rsd <address> <port>")
+                    print(f"[Discovery] Falling back to USB for this session.")
             else:
-                print("[Discovery] Warning: Could not resolve device Wi-Fi IP address. Running session over USB.")
+                print("[Discovery] Running session over USB.")
+
 
     # Get device name and info
     device_name = "iOS Device"
@@ -645,10 +859,11 @@ async def async_main():
                     if udid in cache:
                         reconnect_ip = cache[udid]["ip"]
                         print(f"[Fail-safe] Attempting reconnection using cached IP {reconnect_ip}...")
-                success, device_name, new_lockdown = await silent_reconnect(udid, reconnect_ip)
+                success, device_name, new_lockdown, new_rsd = await silent_reconnect(udid, reconnect_ip)
                 if success:
                     lockdown = new_lockdown
-                    # Update target_ip if we successfully failed over to wireless
+                    if new_rsd is not None:
+                        _wireless_rsd = new_rsd
                     target_ip = reconnect_ip
                     continue
                 else:
