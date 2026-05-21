@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ios-capture"
+version = "0.1.0"
+description = "Continuously sync iOS screenshots, camera photos, and videos to your computer in real-time over AFC."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Austin FM"}
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "pymobiledevice3>=4.0.0"
+]
+
+[project.scripts]
+ios-capture = "ios_capture.orchestrator:main"
+
+[tool.setuptools.packages.find]
+include = ["ios_capture"]

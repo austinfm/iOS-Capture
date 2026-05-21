@@ -1,0 +1,24 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local device cache
+.device_ip
+.device_udid
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Capture session output folders
+captures/
+capture_*/
+output_*/
+*.log
+
+# Distribution / packaging build artifacts
+*.egg-info/
+build/
+dist/
